@@ -23,7 +23,7 @@ Run it as your normal user. It asks for `sudo` only if it has to install package
 ## What it does
 
 1. Detects your distro (Arch, Fedora or Debian/Ubuntu based).
-2. Installs any missing PipeWire components (`pipewire`, `pipewire-pulse`, `wireplumber`, and the `pactl`/`pw-*` tools).
+2. Installs any missing PipeWire components (`pipewire`, `pipewire-pulse`, `wireplumber`, and the `pactl`/`pw-*` tools). On Ubuntu 22.04 based systems it upgrades PipeWire from the [PipeWire upstream PPA](https://launchpad.net/~pipewire-debian), because the stock version routes audio unreliably.
 3. Checks that Spotify is installed (native, Flatpak or Snap). **If it is not, spotimic stops.**
 4. Switches your audio server from PulseAudio to PipeWire if needed.
 5. Asks which microphone to use.
@@ -33,6 +33,8 @@ Run it as your normal user. It asks for `sudo` only if it has to install package
 7. Sends Spotify there automatically, every time it starts.
 8. Sets your mic and Spotify to 100% volume.
 9. Installs two systemd user services, so it starts again after every reboot.
+
+spotimic's own devices are never made the system default, so your normal sound is not affected.
 
 ## Audio quality
 
@@ -51,7 +53,7 @@ Most quality loss happens in the app you send the mic to. In Discord, turn off *
 
 ## Supported systems
 
-Needs PipeWire **0.3.65 or newer** and a systemd user session.
+Needs a systemd user session and PipeWire **0.3.65 or newer**. On Ubuntu 22.04 the script installs a newer one for you.
 
 | Distro | Status |
 |---|---|
@@ -59,7 +61,7 @@ Needs PipeWire **0.3.65 or newer** and a systemd user session.
 | Fedora 38+ and derivatives (Nobara…) | ✅ tested |
 | Debian 12, 13 | ✅ tested |
 | Ubuntu 24.04+ and derivatives (Mint 22, Pop!_OS 24.04…) | ✅ tested |
-| Ubuntu 22.04 | ❌ PipeWire too old; spotimic stops with a message |
+| Ubuntu 22.04 and derivatives (Mint 21, Pop!_OS 22.04…) | ✅ tested (PipeWire upgraded from the PPA) |
 
 On PipeWire 1.4+ the mic is made with `module-combine-stream` (one single device). Older versions use an internal mixer device, named "Spotimic mixer (internal, do not select)".
 

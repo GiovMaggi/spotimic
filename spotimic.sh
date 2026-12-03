@@ -70,6 +70,14 @@ pw_module_dir() {
     return 1
 }
 
+# installed PipeWire version as "maj min patch" (empty if not installed)
+pw_version() { pipewire --version 2>/dev/null | grep -oE 'libpipewire [0-9]+\.[0-9]+\.[0-9]+' | tail -1 | awk '{print $2}' | tr . ' '; }
+pw_older_than() {   # $1 $2 $3 = maj min patch
+    local v; v="$(pw_version)"; [[ -n "$v" ]] || return 0
+    local a b c; read -r a b c <<<"$v"
+    (( a < $1 || (a == $1 && (b < $2 || (b == $2 && c < $3))) ))
+}
+
 missing_tools() {
     local miss=()
     have pipewire    || miss+=(pipewire)
@@ -82,28 +90,53 @@ missing_tools() {
     printf '%s\n' "${miss[@]}"
 }
 
-install_deps() {
-    local miss; miss="$(missing_tools)"
-    if [[ -z "$miss" ]]; then ok "Audio components already installed"; return; fi
-    info "Installing missing audio components: $(echo "$miss" | tr '\n' ' ')"
+# apt with automatic retries (Launchpad PPAs sometimes answer 503 for a moment)
+apt_get() { as_root env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 "$@"; }
+retry() { local n; for n in 1 2 3; do "$@" && return 0; (( n < 3 )) && { warn "Failed, retrying in 10 s ($n/3)"; sleep 10; }; done; return 1; }
+
+pkg_install() {   # $1 = 1 to add the PipeWire upstream PPAs (Ubuntu 22.04)
     case "$DISTRO" in
         arch)
             # --ask 4 auto-confirms replacing pulseaudio with pipewire-pulse
             local apkgs=(pipewire pipewire-pulse wireplumber libpulse)
             # a stale package database makes -S fail; fall back to the safe full sync+upgrade
             as_root pacman -S --needed --noconfirm --ask 4 "${apkgs[@]}" 2>/dev/null \
-                || as_root pacman -Syu --needed --noconfirm --ask 4 "${apkgs[@]}" ;;
+                || retry as_root pacman -Syu --needed --noconfirm --ask 4 "${apkgs[@]}" || return 1 ;;
         fedora)
-            as_root dnf install -y --allowerasing pipewire pipewire-pulseaudio wireplumber pipewire-utils pulseaudio-utils ;;
+            retry as_root dnf install -y --allowerasing pipewire pipewire-pulseaudio wireplumber pipewire-utils pulseaudio-utils || return 1 ;;
         debian)
-            as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+            if (( $1 )); then
+                retry apt_get update -qq || return 1
+                have add-apt-repository || retry apt_get install -y -qq software-properties-common || return 1
+                retry as_root add-apt-repository -y ppa:pipewire-debian/pipewire-upstream || return 1
+                retry as_root add-apt-repository -y ppa:pipewire-debian/wireplumber-upstream || return 1
+            fi
+            retry apt_get update -qq || return 1
             local pkgs=(pipewire pipewire-pulse wireplumber pulseaudio-utils)
             apt-cache show pipewire-bin >/dev/null 2>&1 && pkgs+=(pipewire-bin)
             apt-cache show libspa-0.2-modules >/dev/null 2>&1 && pkgs+=(libspa-0.2-modules)
-            as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}" ;;
+            retry apt_get install -y "${pkgs[@]}" || return 1 ;;
     esac
+}
+
+DEPS_CHANGED=0
+install_deps() {
+    local miss need_ppa=0
+    miss="$(missing_tools)"
+    # Ubuntu 22.04 based systems ship PipeWire 0.3.48 / WirePlumber 0.4.8, which route
+    # streams unreliably: upgrade them from the PipeWire upstream PPA
+    if [[ "$DISTRO" == debian && "${UBUNTU_CODENAME:-}" == jammy ]] && pw_older_than 0 3 65; then need_ppa=1; fi
+    if [[ -z "$miss" && $need_ppa -eq 0 ]]; then ok "Audio components already installed"; return; fi
+    if (( need_ppa )); then
+        info "Your PipeWire is too old for this; upgrading it from the PipeWire upstream PPA"
+    else
+        info "Installing missing audio components: $(echo "$miss" | tr '\n' ' ')"
+    fi
+    DEPS_CHANGED=1
+    pkg_install "$need_ppa" || die "Installing the audio packages failed (see the messages above). Check your internet connection and run spotimic again."
     miss="$(missing_tools)"
     [[ -z "$miss" ]] || die "Still missing after install: $(echo "$miss" | tr '\n' ' ')"
+    if (( need_ppa )) && pw_older_than 0 3 65; then die "PipeWire upgrade from the PPA did not work."; fi
     ok "Audio components installed"
 }
 
@@ -129,7 +162,16 @@ has_source() { pa list short sources 2>/dev/null | awk -v n="$1" '$2 == n {f=1} 
 has_sink()   { pa list short sinks   2>/dev/null | awk -v n="$1" '$2 == n {f=1} END {exit !f}'; }
 
 ensure_pipewire_server() {
-    if server_is_pipewire; then ok "Audio server: PipeWire"; return; fi
+    if server_is_pipewire; then
+        if (( DEPS_CHANGED )); then   # make the freshly installed version the running one
+            info "Restarting PipeWire to load the new version"
+            systemctl --user disable --now pipewire-media-session.service >/dev/null 2>&1 || true
+            systemctl --user enable wireplumber.service >/dev/null 2>&1 || true
+            systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service >/dev/null 2>&1 || true
+            local i; for i in $(seq 20); do server_is_pipewire && break; sleep 0.5; done
+        fi
+        ok "Audio server: PipeWire"; return
+    fi
     info "Switching your audio server from PulseAudio to PipeWire"
     systemctl --user disable --now pulseaudio.service pulseaudio.socket >/dev/null 2>&1 || true
     systemctl --user mask pulseaudio.service pulseaudio.socket >/dev/null 2>&1 || true
@@ -150,7 +192,7 @@ detect_mode() {
     [[ -n "$PW_VER" ]] || die "Could not determine the PipeWire version."
     local maj min pat; IFS=. read -r maj min pat <<<"$PW_VER"
     if (( maj == 0 && (min < 3 || (min == 3 && pat < 65)) )); then
-        die "PipeWire $PW_VER is too old: spotimic needs 0.3.65 or newer (Debian 12+, Ubuntu 24.04+, Fedora 38+, Arch). Upgrade your distribution first."
+        die "PipeWire $PW_VER is too old: spotimic needs 0.3.65 or newer. Update your system first."
     fi
     local dir; dir="$(pw_module_dir)"
     # combine-stream only sums its inputs reliably from PipeWire 1.4 (1.0.x overwrites)
@@ -239,7 +281,8 @@ context.modules = [
     { name = libpipewire-module-loopback
       args = {
         audio.position = [ FL FR ]
-        capture.props  = { node.name = "$SINK" node.description = "Spotify (to Mic)" media.class = "Audio/Sink" }
+        capture.props  = { node.name = "$SINK" node.description = "Spotify (to Mic)" media.class = "Audio/Sink"
+                           priority.session = 0 priority.driver = 0 }
         playback.props = { node.name = "$SINK.out" node.description = "Spotify (to speakers)" node.passive = true }
       }
     }
@@ -254,7 +297,7 @@ EOF
         node.name = "$SRC"
         node.description = "$vdesc"
         combine.latency-compensate = false
-        combine.props = { audio.position = [ FL FR ] }
+        combine.props = { audio.position = [ FL FR ] priority.session = 0 priority.driver = 0 }
         stream.rules = [
           { matches = [ { node.name = "$mic" } ]
             actions = { create-stream = { combine.audio.position = [ FL FR ] audio.position = [ FL FR ] } } }
@@ -273,8 +316,9 @@ EOF
       args = {
         audio.position = [ FL FR ]
         capture.props  = { node.name = "$BUS" node.description = "Spotimic mixer (internal, do not select)"
-                           media.class = "Audio/Sink" node.virtual = true }
-        playback.props = { node.name = "$SRC" node.description = "$vdesc" media.class = "Audio/Source" }
+                           media.class = "Audio/Sink" node.virtual = true priority.session = 0 priority.driver = 0 }
+        playback.props = { node.name = "$SRC" node.description = "$vdesc" media.class = "Audio/Source"
+                           priority.session = 0 priority.driver = 0 }
       }
     }
     # Your mic -> mixer
@@ -369,13 +413,54 @@ route_all() {
     local id
     for id in $(pa list short sink-inputs 2>/dev/null | awk '{print $1}'); do route_one "$id"; done
 }
+# "id<TAB>device-index<TAB>node.name" for every sink-input / source-output
+list_streams() {   # $1 = sink-inputs | source-outputs
+    pa list "$1" 2>/dev/null | awk '
+        /^(Sink Input|Source Output) #/ { if (id != "") print id "\t" dev "\t" nn; id = substr($3, 2); dev = ""; nn = "" }
+        /^[ \t]+(Sink|Source): /       { dev = $2 }
+        /^[ \t]+node\.name = /        { v = $0; sub(/^[^"]*"/, "", v); sub(/"$/, "", v); nn = v }
+        END                            { if (id != "") print id "\t" dev "\t" nn }'
+}
+dev_index() { pa list short "$1" 2>/dev/null | awk -v n="$2" '$2 == n {print $1; exit}'; }
+
+# Bus mode only: older WirePlumber (e.g. Ubuntu 22.04) can ignore stream targets and
+# link our internal feeds to the wrong device. Put them back where they belong, and
+# mute the mic feed while the chosen mic is unplugged (never loop the virtual mic).
+fix_feeds() {
+    local bus mic mic_i spot_i id dev nn
+    bus="$(dev_index sinks "$BUS")"; [[ -n "$bus" ]] || return 0
+    [[ -r "$STATE_DIR/mic" ]] && mic="$(cat "$STATE_DIR/mic")" || mic=""
+    mic_i="$(dev_index sources "$mic")"; spot_i="$(dev_index sources "$SINK.monitor")"
+    while IFS=$'\t' read -r id dev nn; do
+        case "$nn" in
+            "$SRC.mic.out"|"$SRC.spotify.out") [[ "$dev" == "$bus" ]] || pa move-sink-input "$id" "$BUS" 2>/dev/null || true ;;
+        esac
+    done < <(list_streams sink-inputs)
+    while IFS=$'\t' read -r id dev nn; do
+        case "$nn" in
+            "$SRC.mic")
+                if [[ -n "$mic_i" ]]; then
+                    [[ "$dev" == "$mic_i" ]] || pa move-source-output "$id" "$mic" 2>/dev/null || true
+                    pa set-source-output-mute "$id" 0 2>/dev/null || true
+                else
+                    pa set-source-output-mute "$id" 1 2>/dev/null || true
+                fi ;;
+            "$SRC.spotify")
+                [[ -z "$spot_i" || "$dev" == "$spot_i" ]] || pa move-source-output "$id" "$SINK.monitor" 2>/dev/null || true ;;
+        esac
+    done < <(list_streams source-outputs)
+}
+
 router() {
     local i
     for i in $(seq 40); do has_sink "$SINK" && break; sleep 0.5; done
+    fix_feeds
     route_all
     pa subscribe | while read -r line; do
         if [[ "$line" =~ ^Event\ \'new\'\ on\ sink-input\ \#([0-9]+) ]]; then
-            sleep 0.2; route_one "${BASH_REMATCH[1]}"
+            sleep 0.2; route_one "${BASH_REMATCH[1]}"; fix_feeds
+        elif [[ "$line" =~ ^Event\ \'(new|change|remove)\'\ on\ (source|sink|source-output|sink-input)\  ]]; then
+            fix_feeds
         fi
     done
 }
@@ -403,6 +488,12 @@ set_volumes() {
     pa set-source-volume "$SRC" 100% && pa set-source-mute "$SRC" 0 || true
     pa set-sink-volume "$SINK" 100% && pa set-sink-mute "$SINK" 0 || true
     route_all
+    # never leave spotimic's own devices as the system default
+    [[ "$(pa get-default-source 2>/dev/null)" == "$SRC" ]] && pa set-default-source "$MIC_NAME"
+    if [[ "$(pa get-default-sink 2>/dev/null)" == "$SINK" ]]; then
+        local other; other="$(pa list short sinks | awk -v s="$SINK" -v b="$BUS" '$2 != s && $2 != b {print $2; exit}')"
+        [[ -n "$other" ]] && pa set-default-sink "$other"
+    fi
     ok "Mic and Spotify volume set to 100%"
 }
 
@@ -426,10 +517,10 @@ cmd_setup() {
     install_self
     write_pw_conf
     write_units
+    mkdir -p "$STATE_DIR"; printf '%s\n' "$MIC_NAME" >"$STATE_DIR/mic"
     start_services
     set_volumes
     verify
-    mkdir -p "$STATE_DIR"; printf '%s\n' "$MIC_NAME" >"$STATE_DIR/mic"
     echo
     printf '%sDone!%s In Discord / your game / OBS select this microphone:\n\n' "$G$B" "$N"
     printf '    %s%s + Spotify%s\n\n' "$B" "$MIC_DESC" "$N"
@@ -462,7 +553,8 @@ case "${1:-}" in
     status)          cmd_status ;;
     uninstall|remove) cmd_uninstall ;;
     __router)        router ;;
-    __genconf)       detect_mode; MIC_NAME="$2"; MIC_DESC="$3"; write_pw_conf ;;   # used by tests
+    __genconf)       detect_mode; MIC_NAME="$2"; MIC_DESC="$3"; write_pw_conf
+                     mkdir -p "$STATE_DIR"; printf '%s\n' "$MIC_NAME" >"$STATE_DIR/mic" ;;   # used by tests
     __deps)          detect_distro; install_deps; detect_mode; check_spotify ;;   # used by tests
     -v|--version)    echo "spotimic $VERSION" ;;
     -h|--help|help)  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
