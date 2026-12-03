@@ -1,0 +1,470 @@
+#!/usr/bin/env bash
+# spotimic - play Spotify through your microphone (PipeWire virtual mic)
+#
+# Creates a virtual microphone "<your mic> + Spotify" that carries your voice
+# and Spotify mixed together, while you keep hearing Spotify normally.
+# Works on Arch-, Fedora- and Debian/Ubuntu-based distros.
+#
+#   ./spotimic.sh               set up / choose a different mic
+#   ./spotimic.sh --mic NAME    set up non-interactively (NAME = number or pactl source name)
+#   ./spotimic.sh status        show what is running
+#   ./spotimic.sh uninstall     remove everything spotimic created
+#
+# License: MIT
+set -euo pipefail
+
+VERSION="1.0.0"
+REPO_RAW="https://raw.githubusercontent.com/GiovMaggi/spotimic/main/spotimic.sh"
+
+CONF_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+BIN_DIR="$HOME/.local/bin"
+BIN="$BIN_DIR/spotimic"
+PW_CONF="$CONF_HOME/pipewire/spotimic.conf"
+UNIT_DIR="$CONF_HOME/systemd/user"
+STATE_DIR="$CONF_HOME/spotimic"
+UNIT_MIX="spotimic.service"
+UNIT_ROUTER="spotimic-router.service"
+
+SINK="spotimic_spotify"   # "Spotify (to Mic)": Spotify plays here
+SRC="spotimic"            # the virtual microphone
+BUS="spotimic_bus"        # internal mixer, only used on PipeWire < 1.0
+
+# ---------------------------------------------------------------- helpers --
+if [[ -t 1 ]]; then B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; C=$'\e[36m'; N=$'\e[0m'; else B='' G='' Y='' R='' C='' N=''; fi
+info() { printf '%s==>%s %s\n' "$C" "$N" "$*"; }
+ok()   { printf '%s ✓%s  %s\n' "$G" "$N" "$*"; }
+warn() { printf '%s !%s  %s\n' "$Y" "$N" "$*" >&2; }
+die()  { printf '%s ✗  %s%s\n' "$R" "$*" "$N" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+pa()   { LC_ALL=C pactl "$@"; }
+
+as_root() {
+    if [[ $EUID -eq 0 ]]; then "$@"
+    elif have sudo; then sudo "$@"
+    else die "Need root to install packages, but sudo is not installed. Install sudo or run the package install yourself."
+    fi
+}
+
+# ----------------------------------------------------------------- distro --
+DISTRO=""
+detect_distro() {
+    [[ -r /etc/os-release ]] || die "Cannot read /etc/os-release, unknown distribution."
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    local ids=" ${ID:-} ${ID_LIKE:-} "
+    case "$ids" in
+        *" arch "*|*" archlinux "*|*" manjaro "*|*" endeavouros "*|*" cachyos "*|*" garuda "*) DISTRO=arch ;;
+        *" fedora "*|*" rhel "*|*" centos "*|*" nobara "*|*" ultramarine "*) DISTRO=fedora ;;
+        *" debian "*|*" ubuntu "*|*" linuxmint "*|*" pop "*|*" zorin "*|*" elementary "*) DISTRO=debian ;;
+        *) die "Unsupported distribution '${PRETTY_NAME:-$ID}'. Supported: Arch, Fedora and Debian/Ubuntu based." ;;
+    esac
+    ok "Distribution: ${PRETTY_NAME:-$ID} (${DISTRO} family)"
+}
+
+# --------------------------------------------------------------- packages --
+pw_module_dir() {
+    local d
+    for d in /usr/lib/pipewire-0.3 /usr/lib64/pipewire-0.3 /usr/lib/*-linux-gnu*/pipewire-0.3; do
+        [[ -e "$d/libpipewire-module-loopback.so" ]] && { echo "$d"; return 0; }
+    done
+    return 1
+}
+
+missing_tools() {
+    local miss=()
+    have pipewire    || miss+=(pipewire)
+    have wireplumber || miss+=(wireplumber)
+    have pactl       || miss+=(pactl)
+    have pw-cli      || miss+=(pw-cli)
+    pw_module_dir >/dev/null || miss+=(pipewire-modules)
+    # pipewire-pulse provides the PulseAudio API that apps and pactl talk to
+    { [[ -e /usr/bin/pipewire-pulse ]] || have pipewire-pulse; } || miss+=(pipewire-pulse)
+    printf '%s\n' "${miss[@]}"
+}
+
+install_deps() {
+    local miss; miss="$(missing_tools)"
+    if [[ -z "$miss" ]]; then ok "Audio components already installed"; return; fi
+    info "Installing missing audio components: $(echo "$miss" | tr '\n' ' ')"
+    case "$DISTRO" in
+        arch)
+            # --ask 4 auto-confirms replacing pulseaudio with pipewire-pulse
+            local apkgs=(pipewire pipewire-pulse wireplumber libpulse)
+            # a stale package database makes -S fail; fall back to the safe full sync+upgrade
+            as_root pacman -S --needed --noconfirm --ask 4 "${apkgs[@]}" 2>/dev/null \
+                || as_root pacman -Syu --needed --noconfirm --ask 4 "${apkgs[@]}" ;;
+        fedora)
+            as_root dnf install -y --allowerasing pipewire pipewire-pulseaudio wireplumber pipewire-utils pulseaudio-utils ;;
+        debian)
+            as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+            local pkgs=(pipewire pipewire-pulse wireplumber pulseaudio-utils)
+            apt-cache show pipewire-bin >/dev/null 2>&1 && pkgs+=(pipewire-bin)
+            apt-cache show libspa-0.2-modules >/dev/null 2>&1 && pkgs+=(libspa-0.2-modules)
+            as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}" ;;
+    esac
+    miss="$(missing_tools)"
+    [[ -z "$miss" ]] || die "Still missing after install: $(echo "$miss" | tr '\n' ' ')"
+    ok "Audio components installed"
+}
+
+# ---------------------------------------------------------------- spotify --
+check_spotify() {
+    if have spotify || have spotify-launcher || [[ -x /opt/spotify/spotify || -x /usr/share/spotify/spotify ]]; then
+        ok "Spotify found"; return
+    fi
+    if have flatpak && flatpak info com.spotify.Client >/dev/null 2>&1; then ok "Spotify found (Flatpak)"; return; fi
+    if have snap && snap list spotify >/dev/null 2>&1; then ok "Spotify found (Snap)"; return; fi
+    die "Spotify is not installed. Install the Spotify desktop app first, then run spotimic again."
+}
+
+# ---------------------------------------------------------- audio server --
+need_user_systemd() {
+    [[ $EUID -ne 0 ]] || die "Run spotimic as your normal user, not root (it will ask for sudo when needed)."
+    systemctl --user show-environment >/dev/null 2>&1 \
+        || die "No systemd user session found. Run spotimic from your desktop session (not over plain su/sudo)."
+}
+
+server_is_pipewire() { pa info 2>/dev/null | awk '/^Server Name:.*PipeWire/ {f=1} END {exit !f}'; }
+has_source() { pa list short sources 2>/dev/null | awk -v n="$1" '$2 == n {f=1} END {exit !f}'; }
+has_sink()   { pa list short sinks   2>/dev/null | awk -v n="$1" '$2 == n {f=1} END {exit !f}'; }
+
+ensure_pipewire_server() {
+    if server_is_pipewire; then ok "Audio server: PipeWire"; return; fi
+    info "Switching your audio server from PulseAudio to PipeWire"
+    systemctl --user disable --now pulseaudio.service pulseaudio.socket >/dev/null 2>&1 || true
+    systemctl --user mask pulseaudio.service pulseaudio.socket >/dev/null 2>&1 || true
+    # some Debian/Ubuntu releases still ship the old session manager
+    systemctl --user disable --now pipewire-media-session.service >/dev/null 2>&1 || true
+    systemctl --user enable --now pipewire.socket pipewire-pulse.socket >/dev/null 2>&1 || true
+    systemctl --user enable --now pipewire.service pipewire-pulse.service wireplumber.service >/dev/null 2>&1 || true
+    local i
+    for i in $(seq 20); do server_is_pipewire && break; sleep 0.5; done
+    server_is_pipewire || die "Could not start PipeWire. Log out and back in (or reboot), then run spotimic again."
+    ok "Audio server: PipeWire (switched; apps that were playing may need a restart)"
+}
+
+PW_VER=""
+MODE=""
+detect_mode() {
+    PW_VER="$(pipewire --version 2>/dev/null | grep -oE 'libpipewire [0-9]+\.[0-9]+\.[0-9]+' | tail -1 | awk '{print $2}')"
+    [[ -n "$PW_VER" ]] || die "Could not determine the PipeWire version."
+    local maj min pat; IFS=. read -r maj min pat <<<"$PW_VER"
+    if (( maj == 0 && (min < 3 || (min == 3 && pat < 65)) )); then
+        die "PipeWire $PW_VER is too old: spotimic needs 0.3.65 or newer (Debian 12+, Ubuntu 24.04+, Fedora 38+, Arch). Upgrade your distribution first."
+    fi
+    local dir; dir="$(pw_module_dir)"
+    # combine-stream only sums its inputs reliably from PipeWire 1.4 (1.0.x overwrites)
+    if (( maj > 1 || (maj == 1 && min >= 4) )) && [[ -e "$dir/libpipewire-module-combine-stream.so" ]]; then
+        MODE=combine
+    else
+        MODE=bus
+    fi
+    [[ -n "${SPOTIMIC_FORCE_MODE:-}" ]] && MODE="$SPOTIMIC_FORCE_MODE"
+    ok "PipeWire $PW_VER (mixer: $MODE)"
+}
+
+# ------------------------------------------------------------- mic choice --
+# Prints "name<TAB>description" for every real input (no monitors, not ours)
+list_mics() {
+    pa list sources | awk '
+        /^Source #/          { if (n != "") print n "\t" d; n=""; d="" }
+        /^[ \t]+Name: /      { sub(/^[ \t]+Name: /, ""); n=$0 }
+        /^[ \t]+Description: /{ sub(/^[ \t]+Description: /, ""); d=$0 }
+        END                  { if (n != "") print n "\t" d }' |
+    awk -F'\t' -v s="$SRC" -v b="$BUS" '$1 !~ /\.monitor$/ && $1 != s && $1 != b'
+}
+
+MIC_NAME=""
+MIC_DESC=""
+choose_mic() {
+    local want="${1:-}" mics def i=1 choice
+    mics="$(list_mics)"
+    [[ -n "$mics" ]] || die "No microphone found. Plug in your mic and run spotimic again."
+    def="$(pa get-default-source 2>/dev/null || true)"
+    local names=() descs=()
+    while IFS=$'\t' read -r n d; do names+=("$n"); descs+=("${d:-$n}"); done <<<"$mics"
+
+    if [[ -n "$want" ]]; then
+        if [[ "$want" =~ ^[0-9]+$ ]] && (( want >= 1 && want <= ${#names[@]} )); then choice=$want
+        else
+            for i in "${!names[@]}"; do [[ "${names[$i]}" == "$want" ]] && choice=$((i + 1)); done
+            [[ -n "${choice:-}" ]] || die "Mic '$want' not found. Run without --mic to pick from a list."
+        fi
+    elif (( ${#names[@]} == 1 )); then
+        choice=1
+        info "Only one microphone found: ${descs[0]}"
+    else
+        [[ -r /dev/tty ]] || die "No terminal to ask on. Use: spotimic --mic <number|name>"
+        echo
+        printf '%sWhich microphone do you want to use?%s\n' "$B" "$N"
+        for i in "${!names[@]}"; do
+            printf '  %s%2d)%s %s' "$B" $((i + 1)) "$N" "${descs[$i]}"
+            [[ "${names[$i]}" == "$def" ]] && printf ' %s(current default)%s' "$G" "$N"
+            echo
+        done
+        while :; do
+            read -r -p "Enter a number [1-${#names[@]}]: " choice </dev/tty || die "Cancelled."
+            [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#names[@]} )) && break
+            warn "Please type a number between 1 and ${#names[@]}."
+        done
+    fi
+    MIC_NAME="${names[$((choice - 1))]}"
+    MIC_DESC="${descs[$((choice - 1))]}"
+    ok "Microphone: $MIC_DESC"
+}
+
+# ---------------------------------------------------------- config files --
+spa_str() { local s="${1//\\/}"; s="${s//\"/\'}"; printf '%s' "$s"; }
+
+write_pw_conf() {
+    local mic; mic="$(spa_str "$MIC_NAME")"
+    local vdesc; vdesc="$(spa_str "$MIC_DESC") + Spotify"
+    mkdir -p "$(dirname "$PW_CONF")"
+    {
+        cat <<EOF
+# Generated by spotimic $VERSION ($MODE mode). Re-run spotimic to change the mic.
+# Virtual mic: "$vdesc" = $MIC_NAME + Spotify
+context.properties = { log.level = 2 }
+context.spa-libs = {
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}
+context.modules = [
+    { name = libpipewire-module-rt flags = [ ifexists nofail ] }
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-adapter }
+
+    # Spotify plays into "Spotify (to Mic)"; it is forwarded to your speakers too
+    { name = libpipewire-module-loopback
+      args = {
+        audio.position = [ FL FR ]
+        capture.props  = { node.name = "$SINK" node.description = "Spotify (to Mic)" media.class = "Audio/Sink" }
+        playback.props = { node.name = "$SINK.out" node.description = "Spotify (to speakers)" node.passive = true }
+      }
+    }
+EOF
+        if [[ "$MODE" == combine ]]; then
+            cat <<EOF
+
+    # The virtual microphone: your mic + Spotify, mixed (32-bit float, unity gain)
+    { name = libpipewire-module-combine-stream
+      args = {
+        combine.mode = source
+        node.name = "$SRC"
+        node.description = "$vdesc"
+        combine.latency-compensate = false
+        combine.props = { audio.position = [ FL FR ] }
+        stream.rules = [
+          { matches = [ { node.name = "$mic" } ]
+            actions = { create-stream = { combine.audio.position = [ FL FR ] audio.position = [ FL FR ] } } }
+          { matches = [ { node.name = "$SINK" } ]
+            actions = { create-stream = { combine.audio.position = [ FL FR ] audio.position = [ FL FR ] stream.capture.sink = true } } }
+        ]
+      }
+    }
+]
+EOF
+        else
+            cat <<EOF
+
+    # Internal mixer -> virtual microphone (older PipeWire without combine-stream)
+    { name = libpipewire-module-loopback
+      args = {
+        audio.position = [ FL FR ]
+        capture.props  = { node.name = "$BUS" node.description = "Spotimic mixer (internal, do not select)"
+                           media.class = "Audio/Sink" node.virtual = true }
+        playback.props = { node.name = "$SRC" node.description = "$vdesc" media.class = "Audio/Source" }
+      }
+    }
+    # Your mic -> mixer
+    { name = libpipewire-module-loopback
+      args = {
+        audio.position = [ FL FR ]
+        capture.props  = { node.name = "$SRC.mic" node.description = "Spotimic: mic feed"
+                           target.object = "$mic" node.target = "$mic" }
+        playback.props = { node.name = "$SRC.mic.out" node.description = "Spotimic: mic feed"
+                           target.object = "$BUS" node.target = "$BUS" node.dont-fallback = true }
+      }
+    }
+    # Spotify -> mixer
+    { name = libpipewire-module-loopback
+      args = {
+        audio.position = [ FL FR ]
+        capture.props  = { node.name = "$SRC.spotify" node.description = "Spotimic: Spotify feed"
+                           target.object = "$SINK" node.target = "$SINK" stream.capture.sink = true }
+        playback.props = { node.name = "$SRC.spotify.out" node.description = "Spotimic: Spotify feed"
+                           target.object = "$BUS" node.target = "$BUS" node.dont-fallback = true }
+      }
+    }
+]
+EOF
+        fi
+    } >"$PW_CONF"
+    ok "Wrote $PW_CONF"
+}
+
+write_units() {
+    local pwbin; pwbin="$(command -v pipewire)"
+    mkdir -p "$UNIT_DIR"
+    cat >"$UNIT_DIR/$UNIT_MIX" <<EOF
+[Unit]
+Description=spotimic: Spotify + microphone virtual mic
+After=pipewire.service pipewire-pulse.service wireplumber.service
+BindsTo=pipewire.service
+
+[Service]
+ExecStart=$pwbin -c $PW_CONF
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=pipewire.service
+EOF
+    cat >"$UNIT_DIR/$UNIT_ROUTER" <<EOF
+[Unit]
+Description=spotimic: send Spotify to the virtual mic
+After=$UNIT_MIX pipewire-pulse.service
+BindsTo=$UNIT_MIX
+
+[Service]
+ExecStart=$BIN __router
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=$UNIT_MIX
+EOF
+    ok "Wrote systemd user services"
+}
+
+install_self() {
+    mkdir -p "$BIN_DIR"
+    local src="${BASH_SOURCE[0]:-}"
+    if [[ -n "$src" && -f "$src" ]]; then
+        [[ "$(readlink -f "$src")" == "$(readlink -f "$BIN" 2>/dev/null || true)" ]] || install -m 755 "$src" "$BIN"
+    else
+        have curl || die "curl is needed to install spotimic when it is piped into bash."
+        curl -fsSL "$REPO_RAW" -o "$BIN.tmp" && chmod 755 "$BIN.tmp" && mv "$BIN.tmp" "$BIN"
+    fi
+    ok "Installed command: $BIN"
+}
+
+# ------------------------------------------------------------ the router --
+# Moves every Spotify stream to the "Spotify (to Mic)" sink at 100% volume.
+is_spotify_input() {   # $1 = sink-input id
+    pa list sink-inputs | awk -v id="$1" '
+        /^Sink Input #/ { cur = ($3 == "#" id) }
+        cur && tolower($0) ~ /application\.(name|process\.binary|id) = ".*spotify/ { found=1 }
+        END { exit !found }'
+}
+route_one() {
+    local id="$1"
+    is_spotify_input "$id" || return 0
+    pa move-sink-input "$id" "$SINK" 2>/dev/null || return 0
+    pa set-sink-input-volume "$id" 100% 2>/dev/null || true
+    pa set-sink-input-mute "$id" 0 2>/dev/null || true
+}
+route_all() {
+    local id
+    for id in $(pa list short sink-inputs 2>/dev/null | awk '{print $1}'); do route_one "$id"; done
+}
+router() {
+    local i
+    for i in $(seq 40); do has_sink "$SINK" && break; sleep 0.5; done
+    route_all
+    pa subscribe | while read -r line; do
+        if [[ "$line" =~ ^Event\ \'new\'\ on\ sink-input\ \#([0-9]+) ]]; then
+            sleep 0.2; route_one "${BASH_REMATCH[1]}"
+        fi
+    done
+}
+
+# ----------------------------------------------------------------- start --
+start_services() {
+    systemctl --user daemon-reload
+    systemctl --user enable "$UNIT_MIX" "$UNIT_ROUTER" >/dev/null 2>&1
+    systemctl --user restart "$UNIT_MIX"
+    systemctl --user restart "$UNIT_ROUTER"
+    local i
+    for i in $(seq 30); do
+        has_source "$SRC" && has_sink "$SINK" && break
+        sleep 0.5
+    done
+    has_source "$SRC" \
+        || die "The virtual mic did not appear. Check: journalctl --user -u $UNIT_MIX"
+    ok "Virtual mic is running"
+}
+
+set_volumes() {
+    if ! { pa set-source-volume "$MIC_NAME" 100% && pa set-source-mute "$MIC_NAME" 0; }; then
+        warn "Could not set the mic volume to 100%"
+    fi
+    pa set-source-volume "$SRC" 100% && pa set-source-mute "$SRC" 0 || true
+    pa set-sink-volume "$SINK" 100% && pa set-sink-mute "$SINK" 0 || true
+    route_all
+    ok "Mic and Spotify volume set to 100%"
+}
+
+verify() {
+    # the mix must be fed by both the mic and the Spotify sink
+    local links; links="$(pw-link -l 2>/dev/null || true)"
+    [[ "$links" == *"$MIC_NAME:capture"* ]] || warn "Your mic is not connected yet (is it plugged in?)"
+}
+
+# -------------------------------------------------------------- commands --
+cmd_setup() {
+    local want_mic="${1:-}"
+    printf '%sspotimic %s%s - Spotify through your microphone\n\n' "$B" "$VERSION" "$N"
+    need_user_systemd
+    detect_distro
+    install_deps
+    check_spotify
+    ensure_pipewire_server
+    detect_mode
+    choose_mic "$want_mic"
+    install_self
+    write_pw_conf
+    write_units
+    start_services
+    set_volumes
+    verify
+    mkdir -p "$STATE_DIR"; printf '%s\n' "$MIC_NAME" >"$STATE_DIR/mic"
+    echo
+    printf '%sDone!%s In Discord / your game / OBS select this microphone:\n\n' "$G$B" "$N"
+    printf '    %s%s + Spotify%s\n\n' "$B" "$MIC_DESC" "$N"
+    echo "Spotify is sent there automatically (and you still hear it)."
+    echo "Change mic: spotimic    Status: spotimic status    Remove: spotimic uninstall"
+    echo "Tip: in Discord turn off Noise Suppression / Echo Cancellation / Auto Gain, or music sounds bad."
+}
+
+cmd_status() {
+    local s
+    for s in "$UNIT_MIX" "$UNIT_ROUTER"; do
+        printf '%-26s %s\n' "$s" "$(systemctl --user is-active "$s" 2>/dev/null || true)"
+    done
+    [[ -r "$STATE_DIR/mic" ]] && echo "mic: $(cat "$STATE_DIR/mic")"
+    pa list short sources 2>/dev/null | awk -v s="$SRC" '$2==s {print "virtual mic: present"}'
+}
+
+cmd_uninstall() {
+    systemctl --user disable --now "$UNIT_ROUTER" "$UNIT_MIX" >/dev/null 2>&1 || true
+    rm -f "$UNIT_DIR/$UNIT_MIX" "$UNIT_DIR/$UNIT_ROUTER" "$PW_CONF"
+    rm -rf "$STATE_DIR"
+    systemctl --user daemon-reload || true
+    rm -f "$BIN"
+    ok "spotimic removed. Spotify goes back to your normal output."
+}
+
+case "${1:-}" in
+    ""|setup)        cmd_setup ;;
+    --mic|-m)        [[ -n "${2:-}" ]] || die "Usage: spotimic --mic <number|name>"; cmd_setup "$2" ;;
+    status)          cmd_status ;;
+    uninstall|remove) cmd_uninstall ;;
+    __router)        router ;;
+    __genconf)       detect_mode; MIC_NAME="$2"; MIC_DESC="$3"; write_pw_conf ;;   # used by tests
+    __deps)          detect_distro; install_deps; detect_mode; check_spotify ;;   # used by tests
+    -v|--version)    echo "spotimic $VERSION" ;;
+    -h|--help|help)  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *)               die "Unknown command '$1'. Try: spotimic --help" ;;
+esac
