@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# spotimic - play Spotify through your microphone (PipeWire virtual mic)
+# spotimic - send any app's audio through your microphone (PipeWire virtual mic)
 #
-# Creates a virtual microphone "<your mic> + Spotify" that carries your voice
-# and Spotify mixed together, while you keep hearing Spotify normally.
+# This script sets up the wiring: a virtual microphone "<your mic> + Apps" that
+# carries your voice plus the apps you choose, while you keep hearing them.
+# It also installs the Spotimic app, where you pick WHICH apps go to the mic.
 # Works on Arch-, Fedora- and Debian/Ubuntu-based distros.
 #
 #   ./spotimic.sh               set up / choose a different mic
@@ -13,19 +14,22 @@
 # License: MIT
 set -euo pipefail
 
-VERSION="1.0.0"
-REPO_RAW="https://raw.githubusercontent.com/GiovMaggi/spotimic/main/spotimic.sh"
+VERSION="2.0.0"
+REPO_RAW_BASE="https://raw.githubusercontent.com/GiovMaggi/spotimic/main"
 
 CONF_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 BIN_DIR="$HOME/.local/bin"
 BIN="$BIN_DIR/spotimic"
+GUI_BIN="$BIN_DIR/spotimic-gui"
+DESKTOP_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/applications/io.github.giovmaggi.spotimic.desktop"
 PW_CONF="$CONF_HOME/pipewire/spotimic.conf"
 UNIT_DIR="$CONF_HOME/systemd/user"
 STATE_DIR="$CONF_HOME/spotimic"
+APPS_FILE="$STATE_DIR/apps"   # apps sent to the mic, managed by the GUI: "key<TAB>name<TAB>icon<TAB>aliases"
 UNIT_MIX="spotimic.service"
 UNIT_ROUTER="spotimic-router.service"
 
-SINK="spotimic_spotify"   # "Spotify (to Mic)": Spotify plays here
+SINK="spotimic_send"      # "Spotimic: send to mic": chosen apps play here
 SRC="spotimic"            # the virtual microphone
 BUS="spotimic_bus"        # internal mixer, only used on PipeWire < 1.0
 
@@ -87,6 +91,9 @@ missing_tools() {
     pw_module_dir >/dev/null || miss+=(pipewire-modules)
     # pipewire-pulse provides the PulseAudio API that apps and pactl talk to
     { [[ -e /usr/bin/pipewire-pulse ]] || have pipewire-pulse; } || miss+=(pipewire-pulse)
+    # the GUI: Python 3 + GTK 4 bindings
+    python3 -c "import gi; gi.require_version('Gtk', '4.0'); from gi.repository import Gtk" >/dev/null 2>&1 \
+        || miss+=(python-gtk4)
     printf '%s\n' "${miss[@]}"
 }
 
@@ -98,12 +105,12 @@ pkg_install() {   # $1 = 1 to add the PipeWire upstream PPAs (Ubuntu 22.04)
     case "$DISTRO" in
         arch)
             # --ask 4 auto-confirms replacing pulseaudio with pipewire-pulse
-            local apkgs=(pipewire pipewire-pulse wireplumber libpulse)
+            local apkgs=(pipewire pipewire-pulse wireplumber libpulse python python-gobject gtk4)
             # a stale package database makes -S fail; fall back to the safe full sync+upgrade
             as_root pacman -S --needed --noconfirm --ask 4 "${apkgs[@]}" 2>/dev/null \
                 || retry as_root pacman -Syu --needed --noconfirm --ask 4 "${apkgs[@]}" || return 1 ;;
         fedora)
-            retry as_root dnf install -y --allowerasing pipewire pipewire-pulseaudio wireplumber pipewire-utils pulseaudio-utils || return 1 ;;
+            retry as_root dnf install -y --allowerasing pipewire pipewire-pulseaudio wireplumber pipewire-utils pulseaudio-utils python3 python3-gobject gtk4 || return 1 ;;
         debian)
             if (( $1 )); then
                 retry apt_get update -qq || return 1
@@ -112,7 +119,7 @@ pkg_install() {   # $1 = 1 to add the PipeWire upstream PPAs (Ubuntu 22.04)
                 retry as_root add-apt-repository -y ppa:pipewire-debian/wireplumber-upstream || return 1
             fi
             retry apt_get update -qq || return 1
-            local pkgs=(pipewire pipewire-pulse wireplumber pulseaudio-utils)
+            local pkgs=(pipewire pipewire-pulse wireplumber pulseaudio-utils python3 python3-gi gir1.2-gtk-4.0)
             apt-cache show pipewire-bin >/dev/null 2>&1 && pkgs+=(pipewire-bin)
             apt-cache show libspa-0.2-modules >/dev/null 2>&1 && pkgs+=(libspa-0.2-modules)
             retry apt_get install -y "${pkgs[@]}" || return 1 ;;
@@ -138,16 +145,6 @@ install_deps() {
     [[ -z "$miss" ]] || die "Still missing after install: $(echo "$miss" | tr '\n' ' ')"
     if (( need_ppa )) && pw_older_than 0 3 65; then die "PipeWire upgrade from the PPA did not work."; fi
     ok "Audio components installed"
-}
-
-# ---------------------------------------------------------------- spotify --
-check_spotify() {
-    if have spotify || have spotify-launcher || [[ -x /opt/spotify/spotify || -x /usr/share/spotify/spotify ]]; then
-        ok "Spotify found"; return
-    fi
-    if have flatpak && flatpak info com.spotify.Client >/dev/null 2>&1; then ok "Spotify found (Flatpak)"; return; fi
-    if have snap && snap list spotify >/dev/null 2>&1; then ok "Spotify found (Snap)"; return; fi
-    die "Spotify is not installed. Install the Spotify desktop app first, then run spotimic again."
 }
 
 # ---------------------------------------------------------- audio server --
@@ -260,12 +257,12 @@ spa_str() { local s="${1//\\/}"; s="${s//\"/\'}"; printf '%s' "$s"; }
 
 write_pw_conf() {
     local mic; mic="$(spa_str "$MIC_NAME")"
-    local vdesc; vdesc="$(spa_str "$MIC_DESC") + Spotify"
+    local vdesc; vdesc="$(spa_str "$MIC_DESC") + Apps"
     mkdir -p "$(dirname "$PW_CONF")"
     {
         cat <<EOF
 # Generated by spotimic $VERSION ($MODE mode). Re-run spotimic to change the mic.
-# Virtual mic: "$vdesc" = $MIC_NAME + Spotify
+# Virtual mic: "$vdesc" = $MIC_NAME + the apps chosen in the Spotimic app
 context.properties = { log.level = 2 }
 context.spa-libs = {
     audio.convert.* = audioconvert/libspa-audioconvert
@@ -277,20 +274,20 @@ context.modules = [
     { name = libpipewire-module-client-node }
     { name = libpipewire-module-adapter }
 
-    # Spotify plays into "Spotify (to Mic)"; it is forwarded to your speakers too
+    # Chosen apps play into "Spotimic: send to mic"; it is forwarded to your speakers too
     { name = libpipewire-module-loopback
       args = {
         audio.position = [ FL FR ]
-        capture.props  = { node.name = "$SINK" node.description = "Spotify (to Mic)" media.class = "Audio/Sink"
+        capture.props  = { node.name = "$SINK" node.description = "Spotimic: send to mic" media.class = "Audio/Sink"
                            priority.session = 0 priority.driver = 0 }
-        playback.props = { node.name = "$SINK.out" node.description = "Spotify (to speakers)" node.passive = true }
+        playback.props = { node.name = "$SINK.out" node.description = "Spotimic: to speakers" node.passive = true }
       }
     }
 EOF
         if [[ "$MODE" == combine ]]; then
             cat <<EOF
 
-    # The virtual microphone: your mic + Spotify, mixed (32-bit float, unity gain)
+    # The virtual microphone: your mic + chosen apps, mixed (32-bit float, unity gain)
     { name = libpipewire-module-combine-stream
       args = {
         combine.mode = source
@@ -331,13 +328,13 @@ EOF
                            target.object = "$BUS" node.target = "$BUS" node.dont-fallback = true }
       }
     }
-    # Spotify -> mixer
+    # Chosen apps -> mixer
     { name = libpipewire-module-loopback
       args = {
         audio.position = [ FL FR ]
-        capture.props  = { node.name = "$SRC.spotify" node.description = "Spotimic: Spotify feed"
+        capture.props  = { node.name = "$SRC.apps" node.description = "Spotimic: apps feed"
                            target.object = "$SINK" node.target = "$SINK" stream.capture.sink = true }
-        playback.props = { node.name = "$SRC.spotify.out" node.description = "Spotimic: Spotify feed"
+        playback.props = { node.name = "$SRC.apps.out" node.description = "Spotimic: apps feed"
                            target.object = "$BUS" node.target = "$BUS" node.dont-fallback = true }
       }
     }
@@ -353,9 +350,10 @@ write_units() {
     mkdir -p "$UNIT_DIR"
     cat >"$UNIT_DIR/$UNIT_MIX" <<EOF
 [Unit]
-Description=spotimic: Spotify + microphone virtual mic
+Description=spotimic: microphone + apps virtual mic
 After=pipewire.service pipewire-pulse.service wireplumber.service
 BindsTo=pipewire.service
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=$pwbin -c $PW_CONF
@@ -367,9 +365,10 @@ WantedBy=pipewire.service
 EOF
     cat >"$UNIT_DIR/$UNIT_ROUTER" <<EOF
 [Unit]
-Description=spotimic: send Spotify to the virtual mic
+Description=spotimic: send the chosen apps to the virtual mic
 After=$UNIT_MIX pipewire-pulse.service
 BindsTo=$UNIT_MIX
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=$BIN __router
@@ -382,44 +381,106 @@ EOF
     ok "Wrote systemd user services"
 }
 
-install_self() {
-    mkdir -p "$BIN_DIR"
-    local src="${BASH_SOURCE[0]:-}"
-    if [[ -n "$src" && -f "$src" ]]; then
-        [[ "$(readlink -f "$src")" == "$(readlink -f "$BIN" 2>/dev/null || true)" ]] || install -m 755 "$src" "$BIN"
-    else
-        have curl || die "curl is needed to install spotimic when it is piped into bash."
-        curl -fsSL "$REPO_RAW" -o "$BIN.tmp" && chmod 755 "$BIN.tmp" && mv "$BIN.tmp" "$BIN"
+# Copy a file next to this script into place, or download it when piped from curl.
+# When this script IS the installed command (run by the GUI to switch mics), the
+# installed files are already the right ones: keep them, never re-download.
+fetch_file() {   # $1 = file name in the repo, $2 = destination
+    local self here src=""
+    self="$(readlink -f "${BASH_SOURCE[0]:-/nonexistent}" 2>/dev/null || true)"
+    here="$(dirname "$self")"
+    if [[ -f "$self" ]]; then
+        if [[ "$1" == spotimic.sh ]]; then src="$self"; elif [[ -f "$here/$1" ]]; then src="$here/$1"; fi
     fi
-    ok "Installed command: $BIN"
+    if [[ -n "$src" ]]; then
+        if [[ "$src" != "$(readlink -f "$2" 2>/dev/null || true)" ]]; then
+            install -m 755 "$src" "$2.tmp" && mv "$2.tmp" "$2"
+        fi
+    elif [[ "$self" == "$(readlink -f "$BIN" 2>/dev/null || true)" && -f "$2" ]]; then
+        :   # installed command, file already installed
+    else
+        have curl || die "curl is needed to download $1."
+        if ! { curl -fsSL "$REPO_RAW_BASE/$1" -o "$2.tmp" && chmod 755 "$2.tmp" && mv "$2.tmp" "$2"; }; then
+            die "Could not download $1 from GitHub."
+        fi
+    fi
+}
+
+install_self() {
+    mkdir -p "$BIN_DIR" "$(dirname "$DESKTOP_FILE")"
+    fetch_file spotimic.sh "$BIN"
+    fetch_file spotimic-gui "$GUI_BIN"
+    cat >"$DESKTOP_FILE" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Spotimic
+GenericName=Send apps to your mic
+Comment=Choose which apps are sent through your microphone
+Exec=$GUI_BIN
+Icon=audio-input-microphone
+Terminal=false
+Categories=AudioVideo;Audio;Mixer;
+Keywords=microphone;mic;spotify;music;discord;soundboard;
+StartupWMClass=io.github.giovmaggi.spotimic
+EOF
+    have update-desktop-database && update-desktop-database "$(dirname "$DESKTOP_FILE")" >/dev/null 2>&1 || true
+    [[ -f "$APPS_FILE" ]] || : >"$APPS_FILE"
+    ok "Installed the Spotimic app and the spotimic command"
 }
 
 # ------------------------------------------------------------ the router --
-# Moves every Spotify stream to the "Spotify (to Mic)" sink at 100% volume.
-is_spotify_input() {   # $1 = sink-input id
-    pa list sink-inputs | awk -v id="$1" '
-        /^Sink Input #/ { cur = ($3 == "#" id) }
-        cur && tolower($0) ~ /application\.(name|process\.binary|id) = ".*spotify/ { found=1 }
-        END { exit !found }'
+# Sends the streams of the apps listed in $APPS_FILE (chosen in the GUI) to the
+# send-to-mic sink at 100% volume, and moves everything else off it.
+#
+# "id US sink-index US node.name US app name US binary" (US = \037, keeps empty fields)
+list_inputs() {
+    pa list sink-inputs 2>/dev/null | awk '
+        function val(l) { sub(/^[^"]*"/, "", l); sub(/"$/, "", l); return l }
+        function out()  { if (id != "") print id "\037" dev "\037" nn "\037" tolower(an) "\037" tolower(bin) }
+        /^Sink Input #/                           { out(); id = substr($3, 2); dev = nn = an = bin = "" }
+        /^[ \t]+Sink: /                           { dev = $2 }
+        /^[ \t]+node\.name = /                    { nn = val($0) }
+        /^[ \t]+application\.name = /             { an = val($0) }
+        /^[ \t]+application\.process\.binary = /  { bin = val($0) }
+        END                                       { out() }'
 }
-route_one() {
-    local id="$1"
-    is_spotify_input "$id" || return 0
-    pa move-sink-input "$id" "$SINK" 2>/dev/null || return 0
-    pa set-sink-input-volume "$id" 100% 2>/dev/null || true
-    pa set-sink-input-mute "$id" 0 2>/dev/null || true
+# Is a stream's app chosen? Apps file lines: key TAB name TAB icon TAB alias,alias,...
+app_listed() {   # $1 = app name (lowercase), $2 = binary (lowercase)
+    [[ -r "$APPS_FILE" ]] || return 1
+    awk -F'\t' -v n="$1" -v b="$2" '
+        { m[tolower($1)] = 1; k = split(tolower($4), al, ","); for (i = 1; i <= k; i++) if (al[i] != "") m[al[i]] = 1 }
+        END { exit !((n != "" && (n in m)) || (b != "" && (b in m))) }' "$APPS_FILE"
+}
+default_out() {
+    local d; d="$(pa get-default-sink 2>/dev/null)"
+    if [[ -z "$d" || "$d" == "$SINK" || "$d" == "$BUS" ]]; then
+        d="$(pa list short sinks | awk -v s="$SINK" -v b="$BUS" '$2 != s && $2 != b {print $2; exit}')"
+    fi
+    printf '%s' "$d"
 }
 route_all() {
-    local id
-    for id in $(pa list short sink-inputs 2>/dev/null | awk '{print $1}'); do route_one "$id"; done
+    local sink_i id dev nn name bin
+    sink_i="$(dev_index sinks "$SINK")"; [[ -n "$sink_i" ]] || return 0
+    while IFS=$'\037' read -r id dev nn name bin; do
+        [[ "$nn" == spotimic* ]] && continue          # our own internal streams
+        if app_listed "$name" "$bin"; then
+            if [[ "$dev" != "$sink_i" ]]; then
+                pa move-sink-input "$id" "$SINK" 2>/dev/null || continue
+                pa set-sink-input-volume "$id" 100% 2>/dev/null || true
+                pa set-sink-input-mute "$id" 0 2>/dev/null || true
+            fi
+        elif [[ "$dev" == "$sink_i" ]]; then
+            # not (or no longer) chosen: back to the normal output
+            pa move-sink-input "$id" "$(default_out)" 2>/dev/null || true
+        fi
+    done < <(list_inputs)
 }
-# "id<TAB>device-index<TAB>node.name" for every sink-input / source-output
+# "id US device-index US node.name" for every sink-input / source-output
 list_streams() {   # $1 = sink-inputs | source-outputs
     pa list "$1" 2>/dev/null | awk '
-        /^(Sink Input|Source Output) #/ { if (id != "") print id "\t" dev "\t" nn; id = substr($3, 2); dev = ""; nn = "" }
+        /^(Sink Input|Source Output) #/ { if (id != "") print id "\037" dev "\037" nn; id = substr($3, 2); dev = ""; nn = "" }
         /^[ \t]+(Sink|Source): /       { dev = $2 }
         /^[ \t]+node\.name = /        { v = $0; sub(/^[^"]*"/, "", v); sub(/"$/, "", v); nn = v }
-        END                            { if (id != "") print id "\t" dev "\t" nn }'
+        END                            { if (id != "") print id "\037" dev "\037" nn }'
 }
 dev_index() { pa list short "$1" 2>/dev/null | awk -v n="$2" '$2 == n {print $1; exit}'; }
 
@@ -431,12 +492,12 @@ fix_feeds() {
     bus="$(dev_index sinks "$BUS")"; [[ -n "$bus" ]] || return 0
     [[ -r "$STATE_DIR/mic" ]] && mic="$(cat "$STATE_DIR/mic")" || mic=""
     mic_i="$(dev_index sources "$mic")"; spot_i="$(dev_index sources "$SINK.monitor")"
-    while IFS=$'\t' read -r id dev nn; do
+    while IFS=$'\037' read -r id dev nn; do
         case "$nn" in
-            "$SRC.mic.out"|"$SRC.spotify.out") [[ "$dev" == "$bus" ]] || pa move-sink-input "$id" "$BUS" 2>/dev/null || true ;;
+            "$SRC.mic.out"|"$SRC.apps.out") [[ "$dev" == "$bus" ]] || pa move-sink-input "$id" "$BUS" 2>/dev/null || true ;;
         esac
     done < <(list_streams sink-inputs)
-    while IFS=$'\t' read -r id dev nn; do
+    while IFS=$'\037' read -r id dev nn; do
         case "$nn" in
             "$SRC.mic")
                 if [[ -n "$mic_i" ]]; then
@@ -445,7 +506,7 @@ fix_feeds() {
                 else
                     pa set-source-output-mute "$id" 1 2>/dev/null || true
                 fi ;;
-            "$SRC.spotify")
+            "$SRC.apps")
                 [[ -z "$spot_i" || "$dev" == "$spot_i" ]] || pa move-source-output "$id" "$SINK.monitor" 2>/dev/null || true ;;
         esac
     done < <(list_streams source-outputs)
@@ -457,8 +518,8 @@ router() {
     fix_feeds
     route_all
     pa subscribe | while read -r line; do
-        if [[ "$line" =~ ^Event\ \'new\'\ on\ sink-input\ \#([0-9]+) ]]; then
-            sleep 0.2; route_one "${BASH_REMATCH[1]}"; fix_feeds
+        if [[ "$line" =~ ^Event\ \'new\'\ on\ sink-input\  ]]; then
+            sleep 0.2; route_all; fix_feeds
         elif [[ "$line" =~ ^Event\ \'(new|change|remove)\'\ on\ (source|sink|source-output|sink-input)\  ]]; then
             fix_feeds
         fi
@@ -469,6 +530,7 @@ router() {
 start_services() {
     systemctl --user daemon-reload
     systemctl --user enable "$UNIT_MIX" "$UNIT_ROUTER" >/dev/null 2>&1
+    systemctl --user reset-failed "$UNIT_MIX" "$UNIT_ROUTER" >/dev/null 2>&1 || true
     systemctl --user restart "$UNIT_MIX"
     systemctl --user restart "$UNIT_ROUTER"
     local i
@@ -487,18 +549,17 @@ set_volumes() {
     fi
     pa set-source-volume "$SRC" 100% && pa set-source-mute "$SRC" 0 || true
     pa set-sink-volume "$SINK" 100% && pa set-sink-mute "$SINK" 0 || true
-    route_all
     # never leave spotimic's own devices as the system default
     [[ "$(pa get-default-source 2>/dev/null)" == "$SRC" ]] && pa set-default-source "$MIC_NAME"
     if [[ "$(pa get-default-sink 2>/dev/null)" == "$SINK" ]]; then
         local other; other="$(pa list short sinks | awk -v s="$SINK" -v b="$BUS" '$2 != s && $2 != b {print $2; exit}')"
         [[ -n "$other" ]] && pa set-default-sink "$other"
     fi
-    ok "Mic and Spotify volume set to 100%"
+    ok "Mic volume set to 100%"
 }
 
 verify() {
-    # the mix must be fed by both the mic and the Spotify sink
+    # the mix must be fed by the mic
     local links; links="$(pw-link -l 2>/dev/null || true)"
     [[ "$links" == *"$MIC_NAME:capture"* ]] || warn "Your mic is not connected yet (is it plugged in?)"
 }
@@ -506,27 +567,30 @@ verify() {
 # -------------------------------------------------------------- commands --
 cmd_setup() {
     local want_mic="${1:-}"
-    printf '%sspotimic %s%s - Spotify through your microphone\n\n' "$B" "$VERSION" "$N"
+    printf '%sspotimic %s%s - send apps through your microphone\n\n' "$B" "$VERSION" "$N"
     need_user_systemd
     detect_distro
     install_deps
-    check_spotify
     ensure_pipewire_server
     detect_mode
     choose_mic "$want_mic"
+    mkdir -p "$STATE_DIR"; printf '%s\n' "$MIC_NAME" >"$STATE_DIR/mic"
     install_self
     write_pw_conf
     write_units
-    mkdir -p "$STATE_DIR"; printf '%s\n' "$MIC_NAME" >"$STATE_DIR/mic"
     start_services
     set_volumes
     verify
     echo
     printf '%sDone!%s In Discord / your game / OBS select this microphone:\n\n' "$G$B" "$N"
-    printf '    %s%s + Spotify%s\n\n' "$B" "$MIC_DESC" "$N"
-    echo "Spotify is sent there automatically (and you still hear it)."
-    echo "Change mic: spotimic    Status: spotimic status    Remove: spotimic uninstall"
+    printf '    %s%s + Apps%s\n\n' "$B" "$MIC_DESC" "$N"
+    echo "Now open the Spotimic app (in your app menu) and switch on the apps to send to the mic."
+    echo "You keep hearing them normally."
+    echo "Change mic: spotimic (or in the app)   Status: spotimic status   Remove: spotimic uninstall"
     echo "Tip: in Discord turn off Noise Suppression / Echo Cancellation / Auto Gain, or music sounds bad."
+    if [[ -z "${SPOTIMIC_NO_GUI:-}" && -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]]; then
+        setsid -f "$GUI_BIN" >/dev/null 2>&1 </dev/null || true
+    fi
 }
 
 cmd_status() {
@@ -540,11 +604,12 @@ cmd_status() {
 
 cmd_uninstall() {
     systemctl --user disable --now "$UNIT_ROUTER" "$UNIT_MIX" >/dev/null 2>&1 || true
-    rm -f "$UNIT_DIR/$UNIT_MIX" "$UNIT_DIR/$UNIT_ROUTER" "$PW_CONF"
+    pkill -f "^[^ ]*python3[^ ]* $GUI_BIN" >/dev/null 2>&1 || true
+    rm -f "$UNIT_DIR/$UNIT_MIX" "$UNIT_DIR/$UNIT_ROUTER" "$PW_CONF" "$GUI_BIN" "$DESKTOP_FILE"
     rm -rf "$STATE_DIR"
     systemctl --user daemon-reload || true
     rm -f "$BIN"
-    ok "spotimic removed. Spotify goes back to your normal output."
+    ok "spotimic removed. All apps go back to your normal output."
 }
 
 case "${1:-}" in
@@ -555,7 +620,8 @@ case "${1:-}" in
     __router)        router ;;
     __genconf)       detect_mode; MIC_NAME="$2"; MIC_DESC="$3"; write_pw_conf
                      mkdir -p "$STATE_DIR"; printf '%s\n' "$MIC_NAME" >"$STATE_DIR/mic" ;;   # used by tests
-    __deps)          detect_distro; install_deps; detect_mode; check_spotify ;;   # used by tests
+    __deps)          detect_distro; install_deps; detect_mode ;;   # used by tests
+    __route)         route_all ;;   # used by the GUI after the app list changes
     -v|--version)    echo "spotimic $VERSION" ;;
     -h|--help|help)  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
     *)               die "Unknown command '$1'. Try: spotimic --help" ;;
