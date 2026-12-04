@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+"""Spotimic: choose which apps are sent through your microphone.
+
+The wiring (virtual mic, send-to-mic output, router service) is set up by
+spotimic.sh. This app shows every running app, edits the list of chosen apps
+(~/.config/spotimic/apps) and asks the router to apply it.
+
+apps file format, one app per line:  key TAB name TAB icon TAB alias,alias,...
+A stream is sent to the mic when its application.name or process binary
+(lowercase) equals the key or one of the aliases.
+"""
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+
+APP_ID = "io.github.giovmaggi.spotimic"
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "spotimic")
+APPS_FILE = os.path.join(CONF, "apps")
+MIC_FILE = os.path.join(CONF, "mic")
+BIN = os.path.expanduser("~/.local/bin/spotimic")
+SINK = "spotimic_send"
+SRC = "spotimic"
+OWN_PREFIX = "spotimic"
+UNITS = ["spotimic.service", "spotimic-router.service"]
+ECHO_APPS = re.compile(r"discord|vesktop|webcord|teamspeak|mumble|element|signal|telegram|zoom|skype|slack")
+# never used as aliases: shared by many unrelated apps
+GENERIC = {"", "env", "sh", "bash", "dash", "zsh", "fish", "python", "python3", "java", "electron", "node",
+           "flatpak", "bwrap", "wine", "wine64", "wine-preloader", "wine64-preloader", "wineserver", "gjs",
+           "mono", "perl", "ruby", "snap", "xdg-open", "sandbox", "steam-runtime", "pressure-vessel",
+           "systemd", "dbus-daemon", "pipewire", "wireplumber", "pipewire-pulse", "kwin_wayland",
+           "plasmashell", "gnome-shell", "chrome_crashpad_handler", "app", "client",
+           "pacat", "paplay", "parec", "pw-play", "pw-cat", "pw-record", "aplay", "speech-dispatcher"}
+
+CSS = b"""
+.card-box { border: 1px solid alpha(currentColor, 0.15); border-radius: 12px; padding: 12px; }
+.heading { font-weight: bold; }
+.title-big { font-size: 1.15em; font-weight: bold; }
+.dim { opacity: 0.65; }
+.sent { color: #2ec27e; font-weight: bold; }
+.playing { font-weight: bold; }
+.warn-box { background: alpha(#e5a50a, 0.15); border-radius: 12px; padding: 10px; }
+list.apps { border: 1px solid alpha(currentColor, 0.15); border-radius: 12px; }
+list.apps row { padding: 8px 10px; }
+"""
+
+
+# --------------------------------------------------------------- backend --
+def run(*args, timeout=5):
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
+                           env={**os.environ, "LC_ALL": "C"})
+        return r.returncode, r.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+
+def _prop(line):
+    m = re.match(r'\s+([\w.\-]+) = "(.*)"$', line)
+    return (m.group(1), m.group(2)) if m else (None, None)
+
+
+def sink_inputs():
+    """Every playback stream: dict(id, sink, props, corked)."""
+    _, out = run("pactl", "list", "sink-inputs")
+    streams, cur = [], None
+    for line in out.splitlines():
+        if line.startswith("Sink Input #"):
+            cur = {"id": line.split("#", 1)[1].strip(), "sink": "", "props": {}, "corked": False}
+            streams.append(cur)
+        elif cur is not None:
+            s = line.strip()
+            if s.startswith("Sink: "):
+                cur["sink"] = s[6:]
+            elif s.startswith("Corked: "):
+                cur["corked"] = s.endswith("yes")
+            else:
+                k, v = _prop(line)
+                if k:
+                    cur["props"][k] = v
+    return streams
+
+
+def short_list(kind):
+    """{index: name} for sinks or sources."""
+    _, out = run("pactl", "list", "short", kind)
+    res = {}
+    for line in out.splitlines():
+        f = line.split("\t")
+        if len(f) > 1:
+            res[f[0]] = f[1]
+    return res
+
+
+def all_sources():
+    """[(name, description)] of every source."""
+    _, out = run("pactl", "list", "sources")
+    res, name = [], None
+    for line in out.splitlines():
+        s = line.strip()
+        if s.startswith("Name: "):
+            name = s[6:]
+        elif s.startswith("Description: ") and name:
+            res.append((name, s[13:]))
+            name = None
+    return res
+
+
+def mics(srcs):
+    return [(n, d) for n, d in srcs if not n.endswith(".monitor") and not n.startswith(OWN_PREFIX)]
+
+
+def read_apps():
+    """{key: (name, icon, set(aliases))} of chosen apps."""
+    apps = {}
+    try:
+        with open(APPS_FILE) as f:
+            for line in f:
+                p = line.rstrip("\n").split("\t")
+                if p and p[0]:
+                    p += [""] * (4 - len(p))
+                    apps[p[0].lower()] = (p[1] or p[0], p[2], {a for a in p[3].lower().split(",") if a})
+    except FileNotFoundError:
+        pass
+    return apps
+
+
+def _clean(x):
+    return x.replace("\t", " ").replace("\n", " ")
+
+
+def write_apps(apps):
+    os.makedirs(CONF, exist_ok=True)
+    tmp = APPS_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        for k in sorted(apps):
+            name, icon, aliases = apps[k]
+            f.write(f"{k}\t{_clean(name)}\t{_clean(icon)}\t{','.join(sorted(aliases - {k}))}\n")
+    os.replace(tmp, APPS_FILE)
+
+
+def apply_routing():
+    run(BIN, "__route", timeout=15)
+
+
+def services_active():
+    return all(run("systemctl", "--user", "is-active", u)[1].strip() == "active" for u in UNITS)
+
+
+def running_process_names():
+    """Lowercase names (comm, exe and argv[0] basenames) of the user's processes."""
+    uid, names = os.getuid(), set()
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{d}").st_uid != uid:
+                continue
+            with open(f"/proc/{d}/comm") as f:
+                names.add(f.read().strip().lower())
+            try:
+                names.add(os.path.basename(os.readlink(f"/proc/{d}/exe")).lower())
+            except OSError:
+                pass
+            with open(f"/proc/{d}/cmdline", "rb") as f:
+                argv0 = f.read().split(b"\0", 1)[0].decode(errors="ignore")
+            if argv0:
+                names.add(os.path.basename(argv0.split(" ")[0]).lower())
+        except OSError:
+            continue
+    return names
+
+
+def running_flatpaks():
+    if not shutil.which("flatpak"):
+        return set()
+    _, out = run("flatpak", "ps", "--columns=application")
+    return {line.strip().lower() for line in out.splitlines() if line.strip()}
+
+
+def _exe_of(commandline):
+    """Executable basename of a desktop entry's Exec line (skips env wrappers)."""
+    try:
+        parts = shlex.split(re.sub(r"%[a-zA-Z]", "", commandline or ""))
+    except ValueError:
+        parts = (commandline or "").split()
+    while parts and (os.path.basename(parts[0]) == "env" or ("=" in parts[0] and not parts[0].startswith("/"))):
+        parts.pop(0)
+        while parts and parts[0].startswith("-"):
+            parts.pop(0)
+    return os.path.basename(parts[0]).lower() if parts else ""
+
+
+def desktop_catalog():
+    """Installed apps, from their menu entries."""
+    cat, seen = [], set()
+    for ai in Gio.AppInfo.get_all():
+        if not ai.should_show():
+            continue
+        did = (ai.get_id() or "").removesuffix(".desktop")
+        if did.lower() == APP_ID:
+            continue
+        cmd = ai.get_commandline() or ""
+        exe = _exe_of(cmd)
+        flatpak = did.lower() if (exe == "flatpak" or " flatpak run " in f" {cmd} ") else ""
+        key = (ai.get_name() or did).lower()
+        dedupe = flatpak or exe or key
+        if dedupe in seen:
+            continue
+        seen.add(dedupe)
+        aliases = {key, did.lower(), exe}
+        if flatpak:
+            m = re.search(r"--command=(\S+)", cmd)
+            if m:
+                aliases.add(os.path.basename(m.group(1)).lower())
+        icon = ai.get_icon()
+        cat.append({"key": key, "title": ai.get_name() or did,
+                    "icon": icon.to_string() if icon else "application-x-executable",
+                    "exe": exe, "flatpak": flatpak, "aliases": aliases - GENERIC})
+    return cat
+
+
+# ------------------------------------------------------------------- UI --
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Spotimic")
+        self.set_default_size(500, 700)
+        self.set_icon_name("audio-input-microphone")
+        self._sig = None
+        self._busy = False
+        self._mic_names = []
+        self._building = False
+        self._catalog, self._catalog_t = None, 0.0
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(root, f"set_margin_{side}")(16)
+        scroll_root = Gtk.ScrolledWindow()
+        scroll_root.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll_root.set_child(root)
+        self.set_child(scroll_root)
+
+        # problem banner (services stopped / not installed)
+        self.banner = Gtk.Box(spacing=10)
+        self.banner.add_css_class("warn-box")
+        self.banner_label = Gtk.Label(xalign=0, wrap=True, hexpand=True)
+        self.banner_btn = Gtk.Button(label="Start")
+        self.banner_btn.connect("clicked", self.on_start)
+        self.banner.append(self.banner_label)
+        self.banner.append(self.banner_btn)
+        root.append(self.banner)
+
+        # virtual mic card
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card.add_css_class("card-box")
+        top = Gtk.Box(spacing=10)
+        top.append(Gtk.Image.new_from_icon_name("audio-input-microphone"))
+        self.vmic = Gtk.Label(xalign=0, hexpand=True, wrap=True)
+        self.vmic.add_css_class("title-big")
+        top.append(self.vmic)
+        card.append(top)
+        hint = Gtk.Label(xalign=0, wrap=True,
+                         label="Select this as your microphone in Discord, your game or OBS. "
+                               "It carries your voice plus the apps switched on below.")
+        hint.add_css_class("dim")
+        card.append(hint)
+        microw = Gtk.Box(spacing=10)
+        microw.append(Gtk.Label(label="Your microphone", xalign=0))
+        self.mic_model = Gtk.StringList()
+        self.mic_dd = Gtk.DropDown(model=self.mic_model, hexpand=True)
+        self.mic_dd.connect("notify::selected", self.on_mic_changed)
+        microw.append(self.mic_dd)
+        card.append(microw)
+        self.mic_status = Gtk.Label(xalign=0, wrap=True)
+        self.mic_status.add_css_class("dim")
+        card.append(self.mic_status)
+        root.append(card)
+
+        # running apps
+        hrow = Gtk.Box(spacing=8)
+        h = Gtk.Label(label="Running apps", xalign=0, hexpand=True)
+        h.add_css_class("heading")
+        hrow.append(h)
+        self.search = Gtk.SearchEntry(placeholder_text="Filter")
+        self.search.connect("search-changed", lambda *_: self.refresh(force=True))
+        hrow.append(self.search)
+        root.append(hrow)
+        self.running = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.running.add_css_class("apps")
+        root.append(self.running)
+
+        # saved (chosen but not running)
+        self.saved_h = Gtk.Label(label="Saved apps (not running now)", xalign=0)
+        self.saved_h.add_css_class("heading")
+        root.append(self.saved_h)
+        self.saved = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.saved.add_css_class("apps")
+        root.append(self.saved)
+
+        foot = Gtk.Label(xalign=0, wrap=True,
+                         label="Switched-on apps are remembered: they go to the mic whenever they play sound. "
+                               "You always keep hearing them yourself.")
+        foot.add_css_class("dim")
+        root.append(foot)
+
+        self.refresh(force=True)
+        GLib.timeout_add(2000, self.refresh)
+
+    # ---- model
+    def catalog(self):
+        if self._catalog is None or time.monotonic() - self._catalog_t > 60:
+            self._catalog, self._catalog_t = desktop_catalog(), time.monotonic()
+        return self._catalog
+
+    def build_entries(self, streams, sinks, chosen):
+        """Running and playing apps: {key: entry}."""
+        procs, flatpaks = running_process_names(), running_flatpaks()
+        entries = {}
+        for app in self.catalog():
+            exe = app["exe"]
+            is_running = (app["flatpak"] and app["flatpak"] in flatpaks) or \
+                         (not app["flatpak"] and exe not in GENERIC and (exe in procs or exe[:15] in procs))
+            if is_running:
+                entries[app["key"]] = {**app, "aliases": set(app["aliases"]), "playing": False, "sent": False}
+        for s in streams:
+            p = s["props"]
+            name = (p.get("application.name") or "").lower()
+            binary = (p.get("application.process.binary") or "").lower()
+            if not name and not binary:
+                continue
+            e = next((e for e in entries.values() if name and (name == e["key"] or name in e["aliases"])), None) \
+                or next((e for e in entries.values() if binary and binary in e["aliases"]), None)
+            if e is None:   # an app without a menu entry (games under Proton, scripts…)
+                key = name or binary
+                e = entries.setdefault(key, {"key": key, "title": p.get("application.name") or binary,
+                                             "icon": self.icon_for(p), "exe": binary, "flatpak": "",
+                                             "aliases": set(), "playing": False, "sent": False})
+            e["aliases"] |= {name, binary} - GENERIC
+            e["playing"] = e["playing"] or not s["corked"]
+            e["sent"] = e["sent"] or sinks.get(s["sink"]) == SINK
+        for e in entries.values():
+            e["on"] = self.is_chosen(e, chosen)
+        return entries
+
+    @staticmethod
+    def is_chosen(e, chosen):
+        names = {e["key"]} | e["aliases"]
+        return any(k in names or (al & names) for k, (_, _, al) in chosen.items())
+
+    def icon_for(self, props):
+        theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+        for c in (props.get("application.icon_name"), props.get("pipewire.access.portal.app_id"),
+                  props.get("application.id"), props.get("application.process.binary")):
+            if c and theme.has_icon(c):
+                return c
+        return "audio-x-generic"
+
+    # ---- data -> UI
+    def refresh(self, force=False):
+        if self._busy:
+            return True
+        streams = [s for s in sink_inputs() if not s["props"].get("node.name", "").startswith(OWN_PREFIX)]
+        sinks = short_list("sinks")
+        chosen = read_apps()
+        srcs = all_sources()
+        cur_mic = open(MIC_FILE).read().strip() if os.path.exists(MIC_FILE) else ""
+        vdesc = dict(srcs).get(SRC)
+        active = services_active() if os.path.exists(BIN) else False
+        entries = self.build_entries(streams, sinks, chosen)
+        flt = self.search.get_text().strip().lower()
+
+        sig = (tuple(sorted((k, e["title"], e["playing"], e["sent"], e["on"]) for k, e in entries.items())),
+               tuple(sorted(chosen)), tuple(mics(srcs)), cur_mic, vdesc, active, flt)
+        if sig == self._sig and not force:
+            return True
+        self._sig = sig
+        self._building = True
+        try:
+            self.update_header(vdesc, active, mics(srcs), cur_mic)
+            self.fill_running(entries, flt)
+            self.fill_saved(entries, chosen)
+        finally:
+            self._building = False
+        return True
+
+    def update_header(self, vdesc, active, mic_list, cur_mic):
+        if not os.path.exists(BIN):
+            self.banner_label.set_label("Spotimic's wiring is not installed. Run the spotimic installer first.")
+            self.banner_btn.set_visible(False)
+            self.banner.set_visible(True)
+        elif not active or not vdesc:
+            self.banner_label.set_label("The virtual mic is not running.")
+            self.banner_btn.set_visible(True)
+            self.banner.set_visible(True)
+        else:
+            self.banner.set_visible(False)
+        self.vmic.set_label(vdesc or "Virtual mic not running")
+        names = [n for n, _ in mic_list]
+        if names != self._mic_names:
+            self._mic_names = names
+            self.mic_model.splice(0, self.mic_model.get_n_items(), [d for _, d in mic_list])
+        if cur_mic in names:
+            self.mic_dd.set_selected(names.index(cur_mic))
+            self.mic_status.set_label("")
+        else:
+            self.mic_dd.set_selected(Gtk.INVALID_LIST_POSITION)
+            self.mic_status.set_label("Your chosen microphone is not connected." if cur_mic else "")
+        self.mic_status.set_visible(bool(self.mic_status.get_label()))
+
+    def _clear(self, lb):
+        child = lb.get_first_child()
+        while child:
+            nxt = child.get_next_sibling()
+            lb.remove(child)
+            child = nxt
+
+    def _row(self, entry, subtitle, sub_class, active):
+        row = Gtk.ListBoxRow(activatable=False)
+        box = Gtk.Box(spacing=12)
+        try:
+            img = Gtk.Image.new_from_gicon(Gio.Icon.new_for_string(entry["icon"] or "audio-x-generic"))
+        except (GLib.Error, TypeError):
+            img = Gtk.Image.new_from_icon_name("audio-x-generic")
+        img.set_pixel_size(32)
+        box.append(img)
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, valign=Gtk.Align.CENTER)
+        texts.append(Gtk.Label(label=entry["title"], xalign=0, ellipsize=3))
+        st = Gtk.Label(label=subtitle, xalign=0, wrap=True)
+        st.add_css_class(sub_class)
+        texts.append(st)
+        box.append(texts)
+        sw = Gtk.Switch(valign=Gtk.Align.CENTER, active=active)
+        sw.connect("notify::active", self.on_toggle, entry)
+        box.append(sw)
+        row.set_child(box)
+        return row
+
+    def fill_running(self, entries, flt):
+        self._clear(self.running)
+        shown = [e for e in entries.values() if not flt or flt in e["title"].lower()]
+        if not shown:
+            lbl = Gtk.Label(label="No apps match." if flt else "No apps found.", wrap=True)
+            lbl.add_css_class("dim")
+            for side in ("top", "bottom"):
+                getattr(lbl, f"set_margin_{side}")(18)
+            self.running.append(lbl)
+            return
+        # apps playing sound first, then alphabetical
+        for e in sorted(shown, key=lambda e: (not e["playing"], e["title"].lower())):
+            if e["on"] and e["sent"]:
+                sub, cls = "Sent to your mic", "sent"
+            elif e["on"]:
+                sub, cls = "Goes to your mic when it plays sound", "dim"
+            elif e["playing"]:
+                sub, cls = "Playing · only you hear it", "playing"
+            else:
+                sub, cls = "Not playing sound", "dim"
+            if not e["on"] and any(ECHO_APPS.search(a) for a in {e["key"]} | e["aliases"]):
+                sub += " · voice chat apps cause an echo if sent"
+            self.running.append(self._row(e, sub, cls, e["on"]))
+
+    def fill_saved(self, entries, chosen):
+        self._clear(self.saved)
+        rest = []
+        for k, (name, icon, aliases) in chosen.items():
+            names = {k} | aliases
+            if not any(e["key"] in names or (e["aliases"] & names) for e in entries.values()):
+                rest.append({"key": k, "title": name, "icon": icon or "audio-x-generic", "aliases": aliases})
+        self.saved_h.set_visible(bool(rest))
+        self.saved.set_visible(bool(rest))
+        for e in sorted(rest, key=lambda e: e["title"].lower()):
+            self.saved.append(self._row(e, "Goes to your mic when it runs", "dim", True))
+
+    # ---- actions
+    def on_toggle(self, sw, _pspec, entry):
+        if self._building:
+            return
+        apps = read_apps()
+        names = {entry["key"]} | entry["aliases"]
+        for k in [k for k, (_, _, al) in apps.items() if k in names or (al & names)]:
+            del apps[k]
+        if sw.get_active():
+            apps[entry["key"]] = (entry["title"], entry["icon"], set(entry["aliases"]))
+        write_apps(apps)
+        self._run_bg(apply_routing)
+
+    def on_mic_changed(self, dd, _pspec):
+        if self._building:
+            return
+        i = dd.get_selected()
+        if i == Gtk.INVALID_LIST_POSITION or i >= len(self._mic_names):
+            return
+        name = self._mic_names[i]
+        cur = open(MIC_FILE).read().strip() if os.path.exists(MIC_FILE) else ""
+        if name == cur:
+            return
+        self.mic_status.set_label("Switching microphone… apps using the virtual mic may need to reselect it.")
+        self.mic_status.set_visible(True)
+        os.environ["SPOTIMIC_NO_GUI"] = "1"
+        self._run_bg(lambda: run(BIN, "--mic", name, timeout=120))
+
+    def on_start(self, _btn):
+        self._run_bg(lambda: run("systemctl", "--user", "start", *UNITS, timeout=30))
+
+    def _run_bg(self, fn):
+        self._busy = True
+        self.set_sensitive(False)
+
+        def work():
+            try:
+                fn()
+            finally:
+                GLib.idle_add(self._done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _done(self):
+        self._busy = False
+        self.set_sensitive(True)
+        self.refresh(force=True)
+        return False
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+
+    def do_activate(self):
+        win = self.get_active_window()
+        if not win:
+            prov = Gtk.CssProvider()
+            if hasattr(prov, "load_from_string"):
+                prov.load_from_string(CSS.decode())
+            else:
+                prov.load_from_data(CSS)
+            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), prov,
+                                                      Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            win = Window(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))
